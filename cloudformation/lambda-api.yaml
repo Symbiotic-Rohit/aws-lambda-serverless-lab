@@ -1,0 +1,309 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  AWS Lambda and serverless lab - an HTTP API (API Gateway) in front of two
+  Lambda functions, with a DynamoDB table for a simple tasks API.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: lambda-lab
+    AllowedPattern: '^[a-z0-9][a-z0-9-]{1,24}$'
+    Description: Lowercase prefix for resource names
+
+Resources:
+  # ---------- Data ----------
+  TasksTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: id, KeyType: HASH }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+
+  # ---------- Hello function ----------
+  HelloLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectName}-hello'
+      RetentionInDays: 14
+
+  HelloRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+
+  HelloFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: HelloLogGroup
+    Properties:
+      FunctionName: !Sub '${ProjectName}-hello'
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt HelloRole.Arn
+      MemorySize: 128
+      Timeout: 5
+      Code:
+        ZipFile: |
+          import json
+
+
+          def handler(event, context):
+              """Return a greeting and show what Lambda passes in as event and context."""
+              params = event.get("queryStringParameters") or {}
+              name = (params.get("name") or "world").strip()[:50] or "world"
+              print(json.dumps({"requestId": context.aws_request_id, "path": event.get("rawPath")}))
+              body = {
+                  "message": f"Hello, {name}! This response came from AWS Lambda.",
+                  "requestId": context.aws_request_id,
+                  "functionName": context.function_name,
+                  "remainingTimeMs": context.get_remaining_time_in_millis(),
+              }
+              return {
+                  "statusCode": 200,
+                  "headers": {"Content-Type": "application/json"},
+                  "body": json.dumps(body),
+              }
+
+  # ---------- Tasks function ----------
+  TasksLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectName}-tasks'
+      RetentionInDays: 14
+
+  TasksRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+      Policies:
+        - PolicyName: tasks-table-least-privilege
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Scan
+                Resource: !GetAtt TasksTable.Arn
+
+  TasksFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: TasksLogGroup
+    Properties:
+      FunctionName: !Sub '${ProjectName}-tasks'
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt TasksRole.Arn
+      MemorySize: 128
+      Timeout: 10
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref TasksTable
+      Code:
+        ZipFile: |
+          import json
+          import os
+          import time
+          import uuid
+
+          import boto3
+
+          _table = None
+
+
+          def get_table():
+              global _table
+              if _table is None:
+                  _table = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
+              return _table
+
+
+          def respond(status, body=None):
+              resp = {"statusCode": status, "headers": {"Content-Type": "application/json"}}
+              if body is not None:
+                  resp["body"] = json.dumps(body)
+              return resp
+
+
+          def parse_body(event):
+              try:
+                  data = json.loads(event.get("body") or "{}")
+              except ValueError:
+                  return None
+              return data if isinstance(data, dict) else None
+
+
+          def clean_title(value):
+              title = str(value).strip()
+              return title if 0 < len(title) <= 200 else None
+
+
+          def handler(event, context):
+              route = event.get("routeKey", "")
+              task_id = (event.get("pathParameters") or {}).get("id")
+              table = get_table()
+
+              if route == "GET /tasks":
+                  items = table.scan(Limit=50).get("Items", [])
+                  items.sort(key=lambda i: i["createdAt"])
+                  return respond(200, {"tasks": items, "count": len(items)})
+
+              if route == "POST /tasks":
+                  data = parse_body(event)
+                  title = clean_title((data or {}).get("title", ""))
+                  if not title:
+                      return respond(400, {"error": "title is required (1-200 characters)"})
+                  item = {
+                      "id": str(uuid.uuid4()),
+                      "title": title,
+                      "done": False,
+                      "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                  }
+                  table.put_item(Item=item)
+                  return respond(201, item)
+
+              if route in ("GET /tasks/{id}", "PUT /tasks/{id}", "DELETE /tasks/{id}") and task_id:
+                  item = table.get_item(Key={"id": task_id}).get("Item")
+                  if not item:
+                      return respond(404, {"error": "task not found"})
+                  if route == "GET /tasks/{id}":
+                      return respond(200, item)
+                  if route == "DELETE /tasks/{id}":
+                      table.delete_item(Key={"id": task_id})
+                      return respond(204)
+                  data = parse_body(event)
+                  if data is None:
+                      return respond(400, {"error": "body must be a JSON object"})
+                  if "title" in data:
+                      title = clean_title(data["title"])
+                      if not title:
+                          return respond(400, {"error": "title must be 1-200 characters"})
+                      item["title"] = title
+                  if "done" in data:
+                      item["done"] = bool(data["done"])
+                  table.put_item(Item=item)
+                  return respond(200, item)
+
+              return respond(404, {"error": "route not found"})
+
+  # ---------- API Gateway (HTTP API) ----------
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub '${ProjectName}-api'
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins: ['*']
+        AllowMethods: [GET, POST, PUT, DELETE, OPTIONS]
+        AllowHeaders: [content-type]
+
+  HelloIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt HelloFunction.Arn
+      PayloadFormatVersion: '2.0'
+
+  TasksIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt TasksFunction.Arn
+      PayloadFormatVersion: '2.0'
+
+  HelloRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /hello
+      Target: !Sub 'integrations/${HelloIntegration}'
+
+  ListTasksRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /tasks
+      Target: !Sub 'integrations/${TasksIntegration}'
+
+  CreateTaskRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /tasks
+      Target: !Sub 'integrations/${TasksIntegration}'
+
+  GetTaskRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'GET /tasks/{id}'
+      Target: !Sub 'integrations/${TasksIntegration}'
+
+  UpdateTaskRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'PUT /tasks/{id}'
+      Target: !Sub 'integrations/${TasksIntegration}'
+
+  DeleteTaskRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'DELETE /tasks/{id}'
+      Target: !Sub 'integrations/${TasksIntegration}'
+
+  DefaultStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: '$default'
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 20
+        ThrottlingRateLimit: 10
+
+  # Allow API Gateway (and only this API) to invoke each function
+  HelloInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref HelloFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*'
+
+  TasksInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref TasksFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*'
+
+Outputs:
+  ApiUrl:
+    Description: Base URL of the API (paste it into the live demo page)
+    Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+  TableName:
+    Value: !Ref TasksTable

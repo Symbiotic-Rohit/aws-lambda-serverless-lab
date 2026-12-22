@@ -1,0 +1,23 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install tools
+        run: pip install cfn-lint boto3
+      - name: Template is in sync with src/
+        run: python scripts/build_template.py --check
+      - name: Lint CloudFormation template
+        run: cfn-lint cloudformation/lambda-api.yaml
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Validate sample events
+        run: |
+          for f in events/*.json; do python -m json.tool "$f" > /dev/null; echo "OK $f"; done
+      - name: Lint shell scripts
+        run: shellcheck -S warning scripts/*.sh
